@@ -174,7 +174,13 @@ actor SSHService {
 
         guard ret == 0 else {
             logger.error("Tar upload failed: ret=\(ret), stderr=\(stderr)")
-            throw SSHError.transferFailed("SSH error \(ret): \(stderr)")
+            let reason: String
+            switch ret {
+            case -2: reason = "connection lost while sending data"
+            case -3: reason = "timed out waiting for extraction"
+            default: reason = "SSH error \(ret)"
+            }
+            throw SSHError.transferFailed("\(reason) \(stderr)")
         }
 
         guard result.exit_code == 0 else {

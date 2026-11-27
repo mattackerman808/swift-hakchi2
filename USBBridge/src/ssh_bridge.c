@@ -37,7 +37,14 @@ struct ssh_session {
     rndis_handle_t   *rndis;
     tcp_conn_t       *tcp;
     LIBSSH2_SESSION  *ssh;
-    libssh2_socket_t  dummy_sock;  // kept open for libssh2's fcntl calls
+    // libssh2 needs a real fd: it fcntl()s it and, in blocking mode, poll()s it
+    // whenever our recv callback returns EAGAIN. An unconnected socket never
+    // becomes ready on macOS, so that poll() would sleep for the whole API
+    // timeout (120 s) without pumping the TCP stack. We hand libssh2 one end
+    // of a socketpair that is permanently readable+writable instead, so the
+    // poll() returns immediately and libssh2 goes back to our recv callback.
+    libssh2_socket_t  dummy_sock;
+    int               dummy_peer;
     int               recv_timeout_ms;  // timeout for recv callback (adjustable)
 };
 
@@ -140,7 +147,18 @@ ssh_session_t *ssh_session_open(uint16_t vid, uint16_t pid,
     // Step 4: SSH handshake (uses our callbacks)
     // libssh2_session_handshake needs a valid socket fd — it calls
     // fcntl() on it even with custom callbacks. Create a real but unused socket.
-    s->dummy_sock = socket(AF_INET, SOCK_STREAM, 0);
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0) {
+        s->dummy_sock = pair[0];
+        s->dummy_peer = pair[1];
+        // One pending byte keeps dummy_sock readable forever (never read:
+        // libssh2 only reads through our recv callback).
+        const char wake = 0;
+        (void)write(s->dummy_peer, &wake, 1);
+    } else {
+        s->dummy_sock = -1;
+        s->dummy_peer = -1;
+    }
     if (s->dummy_sock < 0) {
         fprintf(stderr, "[SSH] Failed to create dummy socket\n");
         libssh2_session_free(s->ssh);
@@ -155,6 +173,7 @@ ssh_session_t *ssh_session_open(uint16_t vid, uint16_t pid,
         libssh2_session_last_error(s->ssh, &errmsg, NULL, 0);
         fprintf(stderr, "[SSH] Handshake failed: %s (rc=%d)\n", errmsg ? errmsg : "unknown", rc);
         close(s->dummy_sock);
+        close(s->dummy_peer);
         libssh2_session_free(s->ssh);
         tcp_close(tcp);
         rndis_close(rndis);
@@ -179,6 +198,7 @@ ssh_session_t *ssh_session_open(uint16_t vid, uint16_t pid,
             fprintf(stderr, "[SSH] Auth failed: %s (rc=%d)\n", errmsg ? errmsg : "unknown", rc);
             libssh2_session_disconnect(s->ssh, "auth failed");
             close(s->dummy_sock);
+        close(s->dummy_peer);
             libssh2_session_free(s->ssh);
             tcp_close(tcp);
             rndis_close(rndis);
@@ -289,9 +309,10 @@ int ssh_exec(ssh_session_t *s, const char *command, ssh_exec_result_t *result,
     result->stdout_len = (uint32_t)stdout_len;
     result->stderr_buf = stderr_buf;
     result->stderr_len = (uint32_t)stderr_len;
-    result->exit_code = libssh2_channel_get_exit_status(ch);
-
+    // exit-status can arrive after EOF: close (waits for the remote CLOSE)
+    // before reading it, otherwise a failed command may look successful.
     libssh2_channel_close(ch);
+    result->exit_code = libssh2_channel_get_exit_status(ch);
     libssh2_channel_free(ch);
 
     return 0;
@@ -327,6 +348,8 @@ int ssh_exec_stdin(ssh_session_t *s, const char *command,
     fprintf(stderr, "[SSH] exec_stdin: writing %u bytes\n", stdin_len);
     uint32_t written = 0;
     uint32_t last_report = 0;
+    int write_failed = 0;
+    int timed_out = 0;
     while (written < stdin_len) {
         uint32_t chunk = stdin_len - written;
         if (chunk > 32768) chunk = 32768;
@@ -334,10 +357,12 @@ int ssh_exec_stdin(ssh_session_t *s, const char *command,
         ssize_t n = libssh2_channel_write(ch, (const char *)(stdin_data + written), chunk);
         if (n < 0) {
             fprintf(stderr, "[SSH] stdin write error at %u/%u: %zd\n", written, stdin_len, n);
+            write_failed = 1;
             break;
         }
         if (n == 0) {
             fprintf(stderr, "[SSH] stdin write returned 0 at %u/%u\n", written, stdin_len);
+            write_failed = 1;
             break;
         }
         written += (uint32_t)n;
@@ -367,8 +392,11 @@ int ssh_exec_stdin(ssh_session_t *s, const char *command,
     char tmp[4096];
     uint64_t read_deadline = now_ms_ssh() + (uint64_t)timeout_ms;
 
-    for (;;) {
-        if (now_ms_ssh() > read_deadline) break;
+    while (!write_failed) {
+        if (now_ms_ssh() > read_deadline) {
+            timed_out = 1;
+            break;
+        }
 
         int got_data = 0;
 
@@ -415,11 +443,18 @@ int ssh_exec_stdin(ssh_session_t *s, const char *command,
     result->stdout_len = (uint32_t)stdout_len;
     result->stderr_buf = stderr_buf;
     result->stderr_len = (uint32_t)stderr_len;
-    result->exit_code = libssh2_channel_get_exit_status(ch);
-
     libssh2_channel_close(ch);
+    result->exit_code = libssh2_channel_get_exit_status(ch);
     libssh2_channel_free(ch);
 
+    if (write_failed) {
+        fprintf(stderr, "[SSH] exec_stdin: only %u/%u bytes written\n", written, stdin_len);
+        return -2;
+    }
+    if (timed_out) {
+        fprintf(stderr, "[SSH] exec_stdin: timed out waiting for command to finish\n");
+        return -3;
+    }
     return 0;
 }
 
@@ -438,6 +473,7 @@ void ssh_session_close(ssh_session_t *s) {
         libssh2_session_free(s->ssh);
     }
     if (s->dummy_sock >= 0) close(s->dummy_sock);
+    if (s->dummy_peer >= 0) close(s->dummy_peer);
     if (s->tcp) tcp_close(s->tcp);
     if (s->rndis) rndis_close(s->rndis);
 
