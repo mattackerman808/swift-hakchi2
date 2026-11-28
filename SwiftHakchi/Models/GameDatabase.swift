@@ -164,6 +164,9 @@ final class GameDatabase {
         var s = name.lowercased()
         // Replace apostrophes between letters with space (Ghosts'n → ghosts n)
         s = s.replacingOccurrences(of: #"(?<=\w)'(?=\w)"#, with: " ", options: .regularExpression)
+        // Hyphens and underscores separate words (All-Stars → all stars), as
+        // they do in ROM file names once cleaned up
+        s = s.replacingOccurrences(of: #"[-_]"#, with: " ", options: .regularExpression)
         // Strip remaining non-word, non-space characters
         s = s.replacingOccurrences(of: #"[^\w\s]"#, with: "", options: .regularExpression)
         // Collapse whitespace
@@ -241,7 +244,9 @@ final class GameDatabase {
     /// Look up a cover art URL by game name (fuzzy match).
     /// Tries exact normalized match, article variants, and progressive word trimming
     /// (e.g., "Punch-Out!! Featuring Mr. Dream" → "punchout" after trimming).
-    func coverURL(forName name: String) -> String? {
+    /// - Parameter minWords: shortest prefix accepted when trimming words, to
+    ///   avoid matching an unrelated game on a single generic word ("Super").
+    func coverURL(forName name: String, minWords: Int = 1) -> String? {
         // Try all variants of the input name
         for variant in Self.nameVariants(name) {
             if let url = coverByName[variant] { return url }
@@ -250,8 +255,9 @@ final class GameDatabase {
         // Progressive word trimming: try removing words from the end
         // Handles subtitle mismatches (e.g., "Punch-Out!! Featuring Mr. Dream" → "Punch-Out!!")
         let words = Self.normalize(name).split(separator: " ")
-        if words.count > 1 {
-            for length in stride(from: words.count - 1, through: 1, by: -1) {
+        let shortest = max(1, minWords)
+        if words.count > shortest {
+            for length in stride(from: words.count - 1, through: shortest, by: -1) {
                 let partial = words.prefix(length).joined(separator: " ")
                 if let url = coverByName[partial] { return url }
             }

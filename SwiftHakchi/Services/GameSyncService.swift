@@ -232,7 +232,24 @@ actor GameSyncService {
             return !name.hasSuffix(".desktop") && !name.hasSuffix(".png") && !name.hasPrefix(".")
         }
 
-        let romExt = romFile?.pathExtension ?? "nes"
+        var romExt = romFile?.pathExtension ?? "nes"
+        var romData = romFile.flatMap { try? Data(contentsOf: $0) }
+        var saveCount: Int?
+
+        // Canoe (SNES Classic emulator) only loads .sfrom — a raw .sfc/.smc
+        // fails at launch with error C7. Convert on the fly, local files untouched.
+        if consoleType.isSNES, ["sfc", "smc"].contains(romExt.lowercased()), let raw = romData {
+            do {
+                let converted = try SfromConverter.convert(raw)
+                romData = converted.data
+                romExt = "sfrom"
+                saveCount = converted.saveCount
+                logger.info("Converted \(game.name) to .sfrom (\(converted.romType == .hiRom ? "HiROM" : "LoROM"), title=\(converted.title))")
+            } catch {
+                logger.error("SFROM conversion failed for \(game.name): \(error.localizedDescription) — uploading raw ROM")
+            }
+        }
+
         let safeRomFilename = "\(code).\(romExt)"
         let romConsolePath = "\(storageDir)/\(code)/\(safeRomFilename)"
 
@@ -241,7 +258,8 @@ actor GameSyncService {
                 .flatMap { try? Data(contentsOf: $0) } ?? Data(),
             game: game,
             romConsolePath: romConsolePath,
-            storagePath: "\(storageDir)/\(code)"
+            storagePath: "\(storageDir)/\(code)",
+            saveCount: saveCount
         )
 
         // --- .storage/{code}/ — ROM + PNG ---
@@ -253,8 +271,14 @@ actor GameSyncService {
 
         var hasPng = false
         for file in files {
-            guard let data = try? Data(contentsOf: file) else { continue }
             let filename = file.lastPathComponent
+            if romFile != nil && filename == romFile!.lastPathComponent {
+                if let romData {
+                    storageTar.addFile(name: "\(code)/\(safeRomFilename)", contents: romData)
+                }
+                continue
+            }
+            guard let data = try? Data(contentsOf: file) else { continue }
             if filename.hasSuffix(".desktop") {
                 continue
             } else if filename.hasSuffix(".png") {
@@ -264,8 +288,6 @@ actor GameSyncService {
                 storageTar.addFile(name: "\(code)/\(code).png", contents: resized)
                 let small = resizeCoverArt(data: data, width: 40, height: 40)
                 storageTar.addFile(name: "\(code)/\(code)_small.png", contents: small)
-            } else if romFile != nil && filename == romFile!.lastPathComponent {
-                storageTar.addFile(name: "\(code)/\(safeRomFilename)", contents: data)
             } else {
                 storageTar.addFile(name: "\(code)/\(filename)", contents: data)
             }
@@ -286,7 +308,8 @@ actor GameSyncService {
     }
 
     private func buildGameDesktop(
-        localData: Data, game: Game, romConsolePath: String, storagePath: String
+        localData: Data, game: Game, romConsolePath: String, storagePath: String,
+        saveCount: Int? = nil
     ) -> Data {
         let desktop: DesktopFile
         if localData.isEmpty {
@@ -306,6 +329,7 @@ actor GameSyncService {
             desktop.exec = romConsolePath
         }
 
+        if let saveCount { desktop.saveCount = saveCount }
         desktop.profilePath = "/var/saves"
         desktop.omitProfilePathCode = false
         // Icon={iconPath}/{code}/{iconFilename} — iconPath is .storage parent

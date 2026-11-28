@@ -563,7 +563,29 @@ final class GameManagerService: ObservableObject {
         let gamesDir = config.gamesDirectory
         try? FileManager.default.createDirectory(at: gamesDir, withIntermediateDirectories: true)
 
-        for url in urls {
+        // Archives (.zip/.7z) are unpacked to a temp folder; only the ROM is kept
+        let extractRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SwiftHakchi-import-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: extractRoot) }
+
+        for sourceURL in urls {
+            let url: URL
+            if RomArchiveExtractor.isArchive(sourceURL) {
+                do {
+                    // One subfolder per archive so same-named ROMs can't collide
+                    url = try RomArchiveExtractor.extractROM(
+                        from: sourceURL,
+                        to: extractRoot.appendingPathComponent(UUID().uuidString)
+                    )
+                    logger.info("Extracted \(url.lastPathComponent) from \(sourceURL.lastPathComponent)")
+                } catch {
+                    logger.error("Can't import \(sourceURL.lastPathComponent): \(error.localizedDescription)")
+                    continue
+                }
+            } else {
+                url = sourceURL
+            }
+
             // Compute CRC32 (with header stripping) for deterministic code + DB lookup
             let romCrc = CRC32.romChecksum(file: url)
             let code = generateCode(for: consoleType, crc32: romCrc)
@@ -601,6 +623,11 @@ final class GameManagerService: ObservableObject {
                 // Still grab cover URL even without full metadata (romfiles.xml match)
                 if let dbEntry = GameDatabase.shared.lookup(romURL: url) {
                     coverUrl = dbEntry.coverUrl
+                }
+                // Patched ROMs (fan translations, hacks) have an unknown CRC:
+                // fall back to a cover matched on the cleaned-up title
+                if coverUrl == nil {
+                    coverUrl = GameDatabase.shared.coverURL(forName: desktop.name, minWords: 2)
                 }
             }
             desktop.exec = defaultExec(for: consoleType, rom: url.lastPathComponent, code: code)
@@ -759,7 +786,15 @@ final class GameManagerService: ObservableObject {
                 // Local games: CRC32 match for metadata + cover
                 let gameDir = gamesDir.appendingPathComponent(game.code)
                 guard let romURL = findROMFile(in: gameDir) else { continue }
-                guard let dbEntry = db.lookup(romURL: romURL) else { continue }
+                guard let dbEntry = db.lookup(romURL: romURL) else {
+                    // Unknown CRC (patched ROM): cover only, matched on the title
+                    let hasCover = game.coverArtPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
+                    if !hasCover, let artUrl = db.coverURL(forName: game.name, minWords: 2) {
+                        downloadCoverArt(urlString: artUrl, gameCode: game.code, gameDir: gameDir)
+                        logger.info("Matched local game cover by name: \(game.code) → \(game.name)")
+                    }
+                    continue
+                }
 
                 if game.publisher == "UNKNOWN" || game.publisher.isEmpty {
                     games[i].name = dbEntry.name
