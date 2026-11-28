@@ -172,7 +172,7 @@ struct HelpView: View {
                 ".nes \u{2014} NES / Famicom ROMs",
                 ".sfc, .smc \u{2014} SNES / Super Famicom ROMs",
                 ".md, .bin \u{2014} Sega Genesis / Mega Drive ROMs",
-                ".zip \u{2014} Compressed ROM archives",
+                ".zip, .7z \u{2014} Compressed ROM archives (the ROM is extracted on import)",
             ])
 
             heading("Importing from Console")

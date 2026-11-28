@@ -616,6 +616,7 @@ final class AppState: ObservableObject {
             .init(filenameExtension: "md")!,
             .init(filenameExtension: "bin")!,
             .init(filenameExtension: "zip")!,
+            .init(filenameExtension: "7z")!,
         ]
         guard panel.runModal() == .OK else { return }
         gameManager.importROMs(
